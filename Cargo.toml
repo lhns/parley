@@ -35,7 +35,9 @@ repository = "https://github.com/linebender/parley"
 
 [workspace.dependencies]
 # Local crates
-parlance = { version = "0.1.1", default-features = false, path = "parlance" }
+# The published parlance 0.1.1 (a later commit than this one), so that the parley crates
+# patched from this fork share parlance with crates.io dependents.
+parlance = { version = "0.1.1", default-features = false }
 fontique = { version = "0.13.0", default-features = false, path = "fontique" }
 parley = { version = "0.13.0", default-features = false, path = "parley" }
 parley_data = { version = "0.13.0", path = "parley_data", default-features = false }
