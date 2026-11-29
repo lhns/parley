@@ -240,6 +240,20 @@ pub(crate) struct LayoutData<B: Brush> {
     pub(crate) alignment: Option<super::Alignment>,
 }
 
+impl<B: Brush> LayoutData<B> {
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.styles.shrink_to_fit();
+        self.style_metrics.shrink_to_fit();
+        self.inline_boxes.shrink_to_fit();
+        self.shaped_text.shrink_to_fit();
+        self.runs.shrink_to_fit();
+        self.items.shrink_to_fit();
+        self.lines.shrink_to_fit();
+        self.line_items.shrink_to_fit();
+        self.aligned_subtree_offsets.shrink_to_fit();
+    }
+}
+
 impl<B: Brush> Default for LayoutData<B> {
     fn default() -> Self {
         Self {

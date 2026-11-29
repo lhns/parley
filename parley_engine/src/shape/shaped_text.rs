@@ -166,12 +166,23 @@ impl ShapedText {
 
     /// Reserve capacity for at least `additional_chars` more characters.
     ///
-    /// This speculatively reserves capacity for `additional_chars` more clusters and glyphs.
+    /// This speculatively reserves capacity for `additional_chars` more clusters. Glyphs are
+    /// not reserved: simple text stores its glyphs in its clusters and leaves this buffer empty.
     #[inline]
     pub(crate) fn reserve(&mut self, additional_chars: usize) {
         self.characters.reserve(additional_chars);
         self.shaped_clusters.reserve(additional_chars);
-        self.glyphs.reserve(additional_chars);
+    }
+
+    /// Shrink every buffer to its length, for results that are kept rather than reused.
+    pub fn shrink_to_fit(&mut self) {
+        self.runs.shrink_to_fit();
+        self.characters.shrink_to_fit();
+        self.shaped_clusters.shrink_to_fit();
+        self.glyphs.shrink_to_fit();
+        self.fonts.shrink_to_fit();
+        self.normalized_coords.shrink_to_fit();
+        self.features.shrink_to_fit();
     }
 
     /// Clear the result while retaining capacity.

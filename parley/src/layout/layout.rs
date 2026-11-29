@@ -56,6 +56,14 @@ impl<B: Brush> Layout<B> {
         self.data.clear();
     }
 
+    /// Shrinks the layout's buffers to their lengths.
+    ///
+    /// For layouts that are kept rather than rebuilt in place: building and line breaking grow
+    /// each buffer past what it ends up holding. Call it again after each line break.
+    pub fn shrink_to_fit(&mut self) {
+        self.data.shrink_to_fit();
+    }
+
     /// Returns the scale factor provided when creating the layout.
     pub fn scale(&self) -> f32 {
         self.data.scale
