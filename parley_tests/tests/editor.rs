@@ -137,3 +137,39 @@ fn editor_set_text_clamps_selection_to_char_boundary() {
     env.driver(&mut editor).insert_or_replace_selection("x");
     assert_eq!(editor.text(), "xé");
 }
+
+#[test]
+fn editor_mask_keeps_the_real_text_and_shows_masks() {
+    let mut env = TestEnv::new(test_name!(), None);
+    let mut editor = env.editor("");
+    editor.set_mask(Some('•'));
+    env.driver(&mut editor).insert_or_replace_selection("aä");
+    env.driver(&mut editor).insert_or_replace_selection("€x");
+    // The buffer (and so the layout and selection) holds one mask per character.
+    assert_eq!(editor.text(), &"aä€x");
+    assert_eq!(editor.raw_text(), "aä€x");
+    assert_eq!(editor.raw_selection().text_range(), 12..12);
+    assert!(!format!("{editor:?}").contains('ä'));
+    // Backspace and delete take one character; the caret is on the masks.
+    env.driver(&mut editor).backdelete();
+    assert_eq!(editor.raw_text(), "aä€");
+    env.driver(&mut editor).move_left();
+    env.driver(&mut editor).delete();
+    assert_eq!(editor.raw_text(), "aä");
+    env.driver(&mut editor).select_all();
+    // A password is not copied out.
+    assert_eq!(editor.selected_text(), None);
+    env.driver(&mut editor).insert_or_replace_selection("pw");
+    assert_eq!(editor.raw_text(), "pw");
+    // The mask comes off: the text shows as itself, the caret keeps its place in characters.
+    editor.set_mask(None);
+    env.driver(&mut editor).move_to_text_end();
+    env.driver(&mut editor).insert_or_replace_selection("!");
+    assert_eq!(editor.raw_text(), "pw!");
+    assert_eq!(editor.raw_selection().text_range(), 3..3);
+    // set_text replaces it, masked again.
+    editor.set_mask(Some('•'));
+    editor.set_text("héllo");
+    assert_eq!(editor.text(), &"héllo");
+    assert_eq!(editor.raw_selection().text_range(), 9..9);
+}

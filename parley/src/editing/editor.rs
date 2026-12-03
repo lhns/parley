@@ -3,7 +3,11 @@
 
 //! A simple plain text editor and related types.
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use alloc::{
+    borrow::{Cow, ToOwned},
+    string::String,
+    vec::Vec,
+};
 use core::{
     cmp::PartialEq,
     default::Default,
@@ -31,6 +35,16 @@ impl Generation {
     /// Make it not what it currently is.
     pub(crate) fn nudge(&mut self) {
         self.0 = self.0.wrapping_add(1);
+    }
+}
+
+/// Text that never shows in `Debug` output (a masked editor's real text).
+#[derive(Clone, Default)]
+struct Hidden(String);
+
+impl Debug for Hidden {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Hidden(..)")
     }
 }
 
@@ -89,7 +103,11 @@ where
     T: Brush + Clone + Debug + PartialEq + Default,
 {
     layout: Layout<T>,
+    /// What the layout shows and the selection indexes: the text, or one mask character per
+    /// character of it while `mask` is set.
     buffer: String,
+    /// The mask character, and the real text (`buffer` holds only masks), for a password field.
+    mask: Option<(char, Hidden)>,
     default_style: StyleSet<T>,
     selection: Selection,
     /// Byte offsets of IME composing preedit text in the text buffer.
@@ -124,6 +142,7 @@ where
         Self {
             default_style: StyleSet::new(font_size),
             buffer: String::default(),
+            mask: None,
             layout: Layout::default(),
             selection: Selection::default(),
             compose: None,
@@ -185,7 +204,7 @@ where
         if range.is_empty() || !self.editor.buffer.is_char_boundary(range.start) {
             return;
         }
-        self.editor.buffer.replace_range(range.clone(), "");
+        self.editor.splice(range.clone(), "");
         self.editor
             .update_compose_for_replaced_range(range.clone(), 0);
         self.update_layout();
@@ -227,7 +246,7 @@ where
         if range.is_empty() || !self.editor.buffer.is_char_boundary(range.end) {
             return;
         }
-        self.editor.buffer.replace_range(range.clone(), "");
+        self.editor.splice(range.clone(), "");
         self.editor.update_compose_for_replaced_range(range, 0);
         self.update_layout();
     }
@@ -245,7 +264,7 @@ where
                 .map(|cluster| cluster.text_range())
                 .and_then(|range| (!range.is_empty()).then_some(range))
             {
-                self.editor.buffer.replace_range(range.clone(), "");
+                self.editor.splice(range.clone(), "");
                 self.editor.update_compose_for_replaced_range(range, 0);
                 self.update_layout();
             }
@@ -261,7 +280,7 @@ where
             let start = focus.index();
             let end = focus.next_logical_word(&self.editor.layout).index();
             if self.editor.buffer.get(start..end).is_some() {
-                self.editor.buffer.replace_range(start..end, "");
+                self.editor.splice(start..end, "");
                 self.editor.update_compose_for_replaced_range(start..end, 0);
                 self.update_layout();
                 self.editor.set_selection(
@@ -301,7 +320,7 @@ where
                     };
                     start
                 };
-                self.editor.buffer.replace_range(start..end, "");
+                self.editor.splice(start..end, "");
                 self.editor.update_compose_for_replaced_range(start..end, 0);
                 self.update_layout();
                 self.editor.set_selection(
@@ -321,7 +340,7 @@ where
             let end = focus.index();
             let start = focus.previous_logical_word(&self.editor.layout).index();
             if self.editor.buffer.get(start..end).is_some() {
-                self.editor.buffer.replace_range(start..end, "");
+                self.editor.splice(start..end, "");
                 self.editor.update_compose_for_replaced_range(start..end, 0);
                 self.update_layout();
                 self.editor.set_selection(
@@ -351,24 +370,17 @@ where
         debug_assert!(!text.is_empty());
         debug_assert!(cursor.map(|cursor| cursor.1 <= text.len()).unwrap_or(true));
 
-        let start = if let Some(preedit_range) = &self.editor.compose {
-            self.editor
-                .buffer
-                .replace_range(preedit_range.clone(), text);
+        let shown = self.editor.shown(text).into_owned();
+        let start = if let Some(preedit_range) = self.editor.compose.clone() {
+            self.editor.splice(preedit_range.clone(), text);
             preedit_range.start
         } else {
-            if self.editor.selection.is_collapsed() {
-                self.editor
-                    .buffer
-                    .insert_str(self.editor.selection.text_range().start, text);
-            } else {
-                self.editor
-                    .buffer
-                    .replace_range(self.editor.selection.text_range(), text);
-            }
-            self.editor.selection.text_range().start
+            let range = self.editor.selection.text_range();
+            let start = range.start;
+            self.editor.splice(range, text);
+            start
         };
-        self.editor.compose = Some(start..start + text.len());
+        self.editor.compose = Some(start..start + shown.len());
         self.editor.show_cursor = cursor.is_some();
         self.update_layout();
 
@@ -376,6 +388,10 @@ where
         // a caret at the start of the preedit text. As `self.editor.show_cursor` is `false`, it
         // won't show up.
         let cursor = cursor.unwrap_or((0, 0));
+        let cursor = (
+            self.editor.shown_offset(text, cursor.0),
+            self.editor.shown_offset(text, cursor.1),
+        );
         self.editor.set_selection(Selection::new(
             self.editor.cursor_at(start + cursor.0),
             self.editor.cursor_at(start + cursor.1),
@@ -399,7 +415,7 @@ where
     /// and moves the cursor to the start of the former preedit region.
     pub fn clear_compose(&mut self) {
         if let Some(preedit_range) = self.editor.compose.take() {
-            self.editor.buffer.replace_range(preedit_range.clone(), "");
+            self.editor.splice(preedit_range.clone(), "");
             self.editor.show_cursor = true;
             self.update_layout();
 
@@ -790,7 +806,8 @@ where
     /// If the current selection is not collapsed, returns the text content of
     /// that selection.
     pub fn selected_text(&self) -> Option<&str> {
-        if self.is_composing() {
+        // A password is not copied out.
+        if self.is_composing() || self.mask.is_some() {
             return None;
         }
         if !self.selection.is_collapsed() {
@@ -894,6 +911,12 @@ where
     /// The return value is a `SplitString` because it
     /// excludes the IME preedit region.
     pub fn text(&self) -> SplitString<'_> {
+        if let Some((_, Hidden(real))) = &self.mask {
+            return match self.compose.clone().map(|r| self.real_range(r)) {
+                Some(r) => SplitString([&real[..r.start], &real[r.end..]]),
+                None => SplitString([real, ""]),
+            };
+        }
         if let Some(preedit_range) = &self.compose {
             SplitString([
                 &self.buffer[..preedit_range.start],
@@ -911,7 +934,10 @@ where
     /// IME preedit contents, which are not meaningful for applications to access; the
     /// in-progress IME content is not itself what the user intends to write.
     pub fn raw_text(&self) -> &str {
-        &self.buffer
+        match &self.mask {
+            Some((_, Hidden(real))) => real,
+            None => &self.buffer,
+        }
     }
 
     /// Get the current `Generation` of the layout, to decide whether to draw.
@@ -922,12 +948,58 @@ where
         self.generation
     }
 
+    /// Show every character as `mask` (a password field), or as itself again with `None`.
+    ///
+    /// The buffer, the layout, the selection and the IME preedit then work on the masks, one
+    /// per character, so the caret, selection and hit-testing follow what is drawn.
+    /// [`text`](Self::text) and [`raw_text`](Self::raw_text) still return the real text, and
+    /// [`selected_text`](Self::selected_text) returns nothing, so it cannot be copied. The
+    /// real text is kept out of `Debug` output. Takes effect at the next layout; the selection
+    /// keeps its position in characters, and an IME preedit ends.
+    pub fn set_mask(&mut self, mask: Option<char>) {
+        if self.mask.as_ref().map(|(m, _)| *m) == mask {
+            return;
+        }
+        let real = self.raw_text().to_owned();
+        let chars = |s: &str, index: usize| s.get(..index).map_or(0, |p| p.chars().count());
+        let index_of = |s: &str, chars: usize| {
+            s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
+        };
+        // The selection in characters, then in the new buffer's bytes.
+        let old = self.selection;
+        let ends = [old.anchor(), old.focus()].map(|c| chars(&self.buffer, c.index));
+        self.mask = mask.map(|m| (m, Hidden(real.clone())));
+        self.buffer.clear();
+        match mask {
+            Some(m) => self.buffer.extend(real.chars().map(|_| m)),
+            None => self.buffer.push_str(&real),
+        }
+        let [a, f] = ends.map(|n| Cursor {
+            index: index_of(&self.buffer, n),
+            ..old.focus()
+        });
+        self.selection = Selection::new(
+            Cursor { affinity: old.anchor().affinity(), ..a },
+            f,
+        );
+        self.compose = None;
+        self.layout_dirty = true;
+    }
+
     /// Replace the whole text buffer.
     ///
     /// The selection keeps its byte offsets, clamped to the new text.
     pub fn set_text(&mut self, is: &str) {
         self.buffer.clear();
-        self.buffer.push_str(is);
+        match &mut self.mask {
+            Some((mask, Hidden(real))) => {
+                real.clear();
+                real.push_str(is);
+                self.buffer.extend(is.chars().map(|_| *mask));
+            }
+            None => self.buffer.push_str(is),
+        }
+        let is = self.buffer.as_str();
         let clamp = |cursor: Cursor| {
             let mut index = cursor.index.min(is.len());
             while !is.is_char_boundary(index) {
@@ -1075,6 +1147,48 @@ where
         }
     }
 
+    /// `s` as the buffer holds it: itself, or one mask character per character.
+    fn shown<'s>(&self, s: &'s str) -> Cow<'s, str> {
+        match &self.mask {
+            Some((mask, _)) => Cow::Owned(s.chars().map(|_| *mask).collect()),
+            None => Cow::Borrowed(s),
+        }
+    }
+
+    /// Where byte `offset` of `s` is in `shown(s)`.
+    fn shown_offset(&self, s: &str, offset: usize) -> usize {
+        match &self.mask {
+            Some((mask, _)) => s.get(..offset).map_or(0, |p| p.chars().count()) * mask.len_utf8(),
+            None => offset,
+        }
+    }
+
+    /// The range of the real text under `range` of the buffer, when masked.
+    fn real_range(&self, range: Range<usize>) -> Range<usize> {
+        let Some((mask, Hidden(real))) = &self.mask else {
+            return range;
+        };
+        let w = mask.len_utf8();
+        let at = |chars: usize| {
+            real.char_indices()
+                .nth(chars)
+                .map_or(real.len(), |(i, _)| i)
+        };
+        at(range.start / w)..at(range.end / w)
+    }
+
+    /// Replace `range` of the buffer with `s` (shown as the buffer shows text), and the same
+    /// characters of the real text of a masked editor. Returns the length put in the buffer.
+    fn splice(&mut self, range: Range<usize>, s: &str) -> usize {
+        let real_range = self.real_range(range.clone());
+        let shown = self.shown(s).into_owned();
+        self.buffer.replace_range(range, &shown);
+        if let Some((_, Hidden(real))) = &mut self.mask {
+            real.replace_range(real_range, s);
+        }
+        shown.len()
+    }
+
     fn update_compose_for_replaced_range(&mut self, old_range: Range<usize>, new_len: usize) {
         if new_len == old_range.len() {
             return;
@@ -1112,15 +1226,11 @@ where
     ) {
         let range = self.selection.text_range();
         let start = range.start;
-        if self.selection.is_collapsed() {
-            self.buffer.insert_str(start, s);
-        } else {
-            self.buffer.replace_range(range.clone(), s);
-        }
-        self.update_compose_for_replaced_range(range, s.len());
+        let shown_len = self.splice(range.clone(), s);
+        self.update_compose_for_replaced_range(range, shown_len);
 
         self.update_layout(font_cx, layout_cx);
-        let new_index = start.saturating_add(s.len());
+        let new_index = start.saturating_add(shown_len);
         let affinity = if s.ends_with(['\n', '\r', '\u{2028}', '\u{2029}']) {
             Affinity::Downstream
         } else {
